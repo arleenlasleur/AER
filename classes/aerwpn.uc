@@ -6,7 +6,7 @@
 // custom already-placed pathnodes (ignore most factory-default)
 
 // todo autoincrease projspeed, proj starts with visible slow speed + mb mesh, go to 12000+ speed after short delay, +sonic break snd
-// todo invis degrade energyfields
+// todo invis degrade by radius energyfields
 // todo atmosphereless tunnels (same as machimegun cutspace F2/F1 switch task). same to toxicsmoke. ideal - toxicliquid
 // idea: asmdcore powering area, same as generators in AS2
 //       lased unlockpattern like on phone
@@ -285,8 +285,8 @@ var float               maxdist,savedist;
 var bool                ena_apscan;                     // for init delay
 // --- zoom, FOV, mouse, timers --------------------------------------------------------------------------------------------
 var globalconfig int    UserSetFOV;   // todo make this automatic. calc necess fov from clipx/clipy ratio
-struct aertimers      {
-  var float      _refire,     _reaim,      _unsnipe,    /*_unfeel,*/     _redodge,    _reammo,     _repower,  _hitsens,
+struct aertimers{
+  var float      _refire,     _reaim,      _unsnipe,   _renavroute,  _redodge,    _reammo,     _repower,  _hitsens,
     _instmap,    _showmsg,    _hidemsg,    _dlmsg,      _reclick,    _unwarnom,   _unwarnaux,  _repush,   _readvhello,
     _rereact,    _rescan,     _releash,    _refeature,  _clrpenmon,  _unspanff,   _reffsta[2], _sh_cap,   _sh_dmgdec,
     _reaccept,   _redisch,    _rechrg,     _unobj,      _untrig,     _rerssi,     _initscan,   _reaz_in,  _reaz_out; };
@@ -530,6 +530,40 @@ var color azm_marker_col_live_enemy;
 var color azm_marker_col_live_friendly;
 var color azm_marker_col_dead_enemy;
 var color azm_marker_col_dead_friendly;
+// --- nav route highlight --------------------------------------------------------------------------------------------------
+const NAV_XY_RADIUS = 128.0;   // recolor of BSP-dots: XY dist to route segment
+const NAV_Z_RADIUS  = 80.0;    // Z dist
+// --- objectives / nav route -----------------------------------------------------------------------------------------------
+var array<Actor> tobjective_ref;   // objective goals list (fill in postbeginplay, up to 128)
+var array<bool>  tobjective_en;    // objective excluded if false
+var int          tobjective_qty;
+var int          tobjective_sel;   // selected obj index, -1 = none
+//var RtNavData    NavData;          // dataholder, found by AllActors
+var RtNavGraphRO MarkGraph;        // = NavData.MarkGraph (readonly copy; lazy update)
+var array<int>   route_nodes;      // current route
+var bool         route_valid;      // true if route_nodes actual and not empty
+var array<byte>  bsp_route_flag;    // bsp dots cache for selected route, true if render cyan
+var bool         bsp_route_dirty;
+var bool         bsp_cache_building; // true if do rebuild
+var int          bsp_cache_i;        // cache pointer - next index of meshverts
+var int          bsp_cache_budget;   // amount of processed points per tick
+var vector       route_bbox_min, route_bbox_max; // boundingbox aka fast dot filter
+// --- nav grid (статическая XY-сетка по рёбрам графа) ----------------------
+const GRID_MAX_CELLS = 16384;  // предел адресации: W*H <= GRID_MAX_CELLS
+const GRID_BASE_CELL = 64.0;   // предпочтительная ячейка (uu)
+const GRID_MAX_CELL  = 128.0;  // максимум огрубления для гигантских карт (uu)
+const GRID_PAD       = 0.0;    // доп. запас сетки вокруг bbox рёбер (uu)
+// --- статическая XY-сетка по рёбрам графа (строится один раз при загрузке) ---
+var array<int>   grid_head;     // grid_head[cell] = первый объект цепочки в ячейке, -1 = пусто
+var array<int>   grid_next;     // grid_next[k]    = следующий объект цепочки, -1 = конец
+var array<int>   grid_seg;      // grid_seg[k]     = индекс ребра графа (в EdgeA/EdgeB)
+var int          grid_w, grid_h;
+var vector       grid_min;      // мировой XY-минимум сетки (bbox рёбер - запас)
+var float        grid_cell;     // фактический размер ячейки (авто: 64..128)
+var bool         grid_ready;    // true = сетка построена
+// --- маркер "ребро входит в текущий маршрут" --------------------------------
+var array<byte>  edge_in_route;  // edge_in_route[e]: 1 = ребро в текущем маршруте
+var array<int>   route_edge_ids; // индексы рёбер ПРОШЛОГО маршрута (для быстрого сброса)
 // --- compass mark related ------------------------------------------------------------------------------------------------
 var vector              pos_objective;
 var bool                ava_objective,
@@ -1405,6 +1439,7 @@ function render_azm_holo_z(canvas c){
 
    c.style = erenderstyle.sty_translucent;
    rel_own = owner_location - AZM_Align;
+   rel_own.z -= 36.0;
 
    for(i=0; i<meshverts_qty; i++){                                       // pass 1: BSP map
       rel = meshverts[i] - AZM_Align; //areamap_datacell.Location; // was -map_c  // todo: use align data, location WILL be wrong
@@ -1422,17 +1457,23 @@ function render_azm_holo_z(canvas c){
       depth = rel_eye dot xv;
       if(depth <= 1.0) continue; // todo raise to 8.0
 
-//    xp = int( (rel_eye dot yv) * clipxdiv2 / depth + clipxdiv2 );
-      xp = int( clipxdiv2 - (rel_eye dot yv) * clipxdiv2 / depth ); // new code
+//    xp = int(             (rel_eye dot yv) * clipxdiv2 / depth + clipxdiv2 );
+      xp = int( clipxdiv2 - (rel_eye dot yv) * clipxdiv2 / depth              ); // new code
       yp = int(-(rel_eye dot zv) * clipxdiv2 / depth + clipydiv2 );
       if(xp < 0 || xp >= c.ClipX || yp < 0 || yp >= c.ClipY) continue;
 
       c.drawcolor = (abs(rel.z - rel_own.z) < 80.0)  // todo change to const
-          ? makecolor(200,200,255)   // mathz floor map, highlight
+          ? makecolor(200,200,255)   // matchz floor map, highlight
           : makecolor(60,60,76);  // regular map
-//      c.drawcolor = makecolor(120,120,153);
+//      c.drawcolor = makecolor(120,120,153); // old code
+
+      // подсветка берётся из кэша — O(1), без пересчёта коридора в кадре
+      if(route_valid && i < bsp_route_flag.size() && bsp_route_flag[i] != 0)   // highlight route (priority)
+//    if(route_valid && NavPointNearRoute(meshverts[i])) // old code, laggy
+         c.drawcolor = makecolor(0,255,255);
       c.setpos(xp,yp);  c.drawicon(texture'aerpixel',0.5);
    }
+
    for(r_i = 0; r_i < azm_reactors_n; r_i++){          // pass 2: reactors
       if(azm_pts_n[r_i] <= 0) continue;
       r_loc = azm_reactors[r_i].center;
@@ -1458,7 +1499,7 @@ function render_azm_holo_z(canvas c){
             if(azm_reactors[r_i].is_opened)   pc = makecolor(120,120,180);  }
          c.drawcolor = pc;
          if(!Azm_reactors[r_i].is_lift){                                         // shade doors if nomatch z
-             if(abs(rel.z - rel_own.z + azm_reactors[r_i].height/2) > 80.0){
+             if(abs(rel.z - rel_own.z - azm_reactors[r_i].height/4) > 80.0){   // ???? height/4 may be huge
                 c.drawcolor = makecolor(pc.r>>1,pc.g>>1,pc.b>>1);
              }
          }
@@ -1635,6 +1676,20 @@ function bool azm_is_enemy(pawn t){
    pri = t.playerreplicationinfo; if(pri != none) pt = pri.team;
    if(t != owner && pt != p.playerreplicationinfo.team) return true;
    return false;
+}
+
+function do_tick_navroute(float f){
+  // 1) Раз в период — пересчёт маршрута (A*) и перезапуск построения кэша.
+  //    Период настраивается: сейчас 0.8, в будущем можно 4.0.
+  tmr._renavroute -= f;
+  if (tmr._renavroute <= 0.0){
+     tmr._renavroute = 4.0;
+     if (tobjective_sel >= 0) NavRouteRebuild();     // A* + bsp_route_dirty=True
+  }
+// if(bsp_route_dirty) NavBuildFlagCache();  // old code
+   // 2) Бесшовное построение кэша по частям.
+   if(bsp_route_dirty && !bsp_cache_building) NavFlagCacheStart();  // new code
+   if(bsp_cache_building)                     NavFlagCacheStep();
 }
 
 function render_pawn_contour(scriptedtexture tex, pawn targ){   // realtime raytracing areamap, don't need data actors, slower
@@ -2039,8 +2094,9 @@ function cut_message(string msg_raw,byte max_cols,byte max_rows,bool bSignTarg){
 function postrender(canvas c){
    if(canvas_finfo == none) return;
    c.font = canvas_finfo.GetCanvasFont();
-   return;
+//   return;
    c.setpos(100,70);
+   debugstr = "obj:" $tobjective_sel;
    c.drawtext(debugstr);
 }
 
@@ -2922,6 +2978,522 @@ function do_tick_reactors(float f){
    }
 }
 
+// ----------------------------------------------------------------------------
+// NAV ROUTE
+// ----------------------------------------------------------------------------
+
+// Найти RtNavStore в уровне и (пере)загрузить из него RtNavGraphRO.
+// ?? lazy update of ref to MarkGraph (may be spawned not immediately)
+function NavEnsureGraph(){              // this must be called after azm_install
+//   local Actor Store;
+   if(MarkGraph!=None) return;          // already loaded
+   if(areamap_datacell==none) return;   // no dataprovider
+
+//   foreach AllActors(Class'Actor', Store){
+//      if (InStr(string(Store.Class), "RtNavStore") != -1){
+         MarkGraph = new(Self) Class'RtNavGraphRO';
+         MarkGraph.LoadFromStore(areamap_datacell);
+         BuildEdgeGrid();
+//         return;
+//      }
+//   }
+}
+
+// MarkGraph may be set later.
+function NavInit(){
+   local Actor A;
+   tobjective_ref.setsize(0);
+   tobjective_en.setsize(0);
+   tobjective_qty = 0;
+   tobjective_sel = -1;
+   route_valid    = False;
+   route_nodes.setsize(0);
+   bsp_route_flag.setsize(0);
+   bsp_route_dirty = True;
+
+   MarkGraph = None;
+   NavEnsureGraph();
+
+   foreach AllActors(Class'Actor', A){    // collect objectives
+      if (A == None) continue;
+      if (instr(caps(string(A.group)), "AERROUTE") == -1) continue;  // save criteria
+      if (tobjective_qty >= 128) break;                            // limit
+      tobjective_ref.Add(A);
+      tobjective_en.Add(True);                                     // default enabled
+      tobjective_qty = tobjective_qty + 1;
+   }
+}
+
+// Подобрать размер ячейки так, чтобы W*H <= GRID_MAX_CELLS при заданном bbox.
+// Возвращает 64, затем 80/96/112/128 по мере роста карты.
+function float ComputeGridCell(float width, float height){
+   local float cell, cells;
+   cell = GRID_BASE_CELL;
+   while (cell < GRID_MAX_CELL){
+      cells = ceil(width  / cell) * ceil(height / cell);
+      if (cells <= GRID_MAX_CELLS) return cell;
+      cell = cell + 16.0;                 // 64 -> 80 -> 96 -> 112 -> ...
+      if (cell > GRID_MAX_CELL) cell = GRID_MAX_CELL;
+   }
+   return GRID_MAX_CELL;
+}
+
+// ============================================================================
+// BuildEdgeGrid
+// ----------------------------------------------------------------------------
+// Строит статическую XY-сетку по ВСЕМ рёбрам MarkGraph (read-only).
+// Ячейка автоподбирается ComputeGridCell (W*H <= GRID_MAX_CELLS).
+// Каждая ячейка хранит список индексов рёбер, чьи AABB (+NAV_XY_RADIUS)
+// её накрывают. Вызывается ОДИН раз после MarkGraph.LoadFromStore().
+// ============================================================================
+function BuildEdgeGrid(){
+   local int    e, a, b, bx, by, bx0, bx1, by0, by1, cell, pad;
+   local vector A2, B2, mn, mx;
+   local float  wid, hei;
+
+   grid_ready = False;
+   grid_head.setsize(0);
+  // todo del>  grid_head_qty_check:   // (set below)
+   grid_next.setsize(0);
+   grid_seg.setsize(0);
+   grid_w = 0; grid_h = 0;
+
+   if (MarkGraph == None || MarkGraph.Edges_qty <= 0) return;
+
+   // --- bbox по всем рёбрам (объединение концов), затем расширить на радиус ---
+   A2 = MarkGraph.NodeLoc_arr[MarkGraph.EdgeA[0]];
+   mn = A2;  mx = A2;
+   for (e = 0; e < MarkGraph.Edges_qty; e++){
+      A2 = MarkGraph.NodeLoc_arr[MarkGraph.EdgeA[e]];
+      B2 = MarkGraph.NodeLoc_arr[MarkGraph.EdgeB[e]];
+      if (A2.X < mn.X) mn.X = A2.X;  if (A2.X > mx.X) mx.X = A2.X;
+      if (A2.Y < mn.Y) mn.Y = A2.Y;  if (A2.Y > mx.Y) mx.Y = A2.Y;
+      if (B2.X < mn.X) mn.X = B2.X;  if (B2.X > mx.X) mx.X = B2.X;
+      if (B2.Y < mn.Y) mn.Y = B2.Y;  if (B2.Y > mx.Y) mx.Y = B2.Y;
+   }
+   mn.X -= NAV_XY_RADIUS;  mn.Y -= NAV_XY_RADIUS;
+   mx.X += NAV_XY_RADIUS;  mx.Y += NAV_XY_RADIUS;
+
+   wid = mx.X - mn.X;  hei = mx.Y - mn.Y;
+   grid_cell = ComputeGridCell(wid, hei);
+   grid_min  = mn;
+   grid_w = Max(1, ceil(wid / grid_cell));
+   grid_h = Max(1, ceil(hei / grid_cell));
+
+   // --- инициализация grid_head (плотный массив по bbox) ---
+   grid_head.setsize(grid_w * grid_h);
+   for (cell = 0; cell < grid_head.size(); cell++) grid_head[cell] = -1;
+
+   // --- добавить каждое ребро во все ячейки, накрытые его AABB (+радиус уже в bbox) ---
+   for (e = 0; e < MarkGraph.Edges_qty; e++){
+      A2 = MarkGraph.NodeLoc_arr[MarkGraph.EdgeA[e]];
+      B2 = MarkGraph.NodeLoc_arr[MarkGraph.EdgeB[e]];
+      // AABB ребра + NAV_XY_RADIUS
+      mn.X = Min(A2.X, B2.X) - NAV_XY_RADIUS;   mn.Y = Min(A2.Y, B2.Y) - NAV_XY_RADIUS;
+      mx.X = Max(A2.X, B2.X) + NAV_XY_RADIUS;   mx.Y = Max(A2.Y, B2.Y) + NAV_XY_RADIUS;
+      bx0 = int((mn.X - grid_min.X) / grid_cell);  by0 = int((mn.Y - grid_min.Y) / grid_cell);
+      bx1 = int((mx.X - grid_min.X) / grid_cell);  by1 = int((mx.Y - grid_min.Y) / grid_cell);
+      bx0 = Clamp(bx0, 0, grid_w - 1);  bx1 = Clamp(bx1, 0, grid_w - 1);
+      by0 = Clamp(by0, 0, grid_h - 1);  by1 = Clamp(by1, 0, grid_h - 1);
+      for (by = by0; by <= by1; by++){
+         for (bx = bx0; bx <= bx1; bx++){
+            cell = by * grid_w + bx;
+            // префиксное добавление: grid_seg[k]=e; grid_next[k]=grid_head[cell]; grid_head[cell]=k
+            grid_seg.setsize(grid_seg.size() +1);
+            grid_next.setsize(grid_next.size() +1);
+            grid_seg[grid_seg.size() -1]  = e;
+            grid_next[grid_next.size() -1] = grid_head[cell];
+            grid_head[cell] = grid_seg.size() -1;
+         }
+      }
+   }
+   grid_ready = True;
+}
+
+// processing objectives fwd/back (enabled only)
+// return -1 if no more valid
+function int NavStepObjective(int from, int step){
+   local int i, idx, cnt;
+   if (tobjective_qty <= 0) return -1;
+   cnt = 0;                 // protect from inf loop if all disabled
+   idx = (from < 0) ? ((step > 0) ? -1 : 0) : from;
+   while (cnt <= tobjective_qty){
+      cnt = cnt + 1;
+      idx = idx + step;
+      // move by end<->0
+      if (idx < 0)          idx = tobjective_qty - 1;
+      if (idx >= tobjective_qty) idx = 0;
+      if (tobjective_en[idx] && tobjective_ref[idx] != None) return idx;
+      if (cnt >= tobjective_qty) break;
+   }
+   return -1;
+}
+
+// select next objective
+exec function nav_obj_next(){
+   local int nxt;
+   if (tobjective_qty <= 0) return;
+   nxt = NavStepObjective(tobjective_sel, +1);
+   if (nxt < 0){ tobjective_sel = -1; route_valid = False; bsp_route_dirty = true; return; }
+   tobjective_sel = nxt;
+   NavRouteRebuild();       // query update
+}
+
+// select prev objective
+exec function nav_obj_prev(){
+   local int prv;
+   if (tobjective_qty <= 0) return;
+   prv = NavStepObjective(tobjective_sel, -1);
+   if (prv < 0){ tobjective_sel = -1; route_valid = False; bsp_route_dirty = true; return; }
+   tobjective_sel = prv;
+   NavRouteRebuild();
+}
+
+// force update
+exec function nav_obj_recalc(){
+   NavRouteRebuild();
+}
+
+// owner_location — user loc, targ = goal.loc
+function NavRouteRebuild(){
+   local vector goal;
+   route_nodes.setsize(0);
+   route_valid = False;
+
+   NavEnsureGraph();
+   if (MarkGraph == None) return;
+   if (tobjective_sel < 0 || tobjective_sel >= tobjective_qty) return;
+   if (!tobjective_en[tobjective_sel]) return;
+   if (tobjective_ref[tobjective_sel] == None) return;
+
+   goal = tobjective_ref[tobjective_sel].Location;
+   if (MarkGraph.FindPath(owner_location, goal, route_nodes))
+      route_valid = (route_nodes.size() >= 1);           // path found
+
+   NavMarkRouteEdges();    // do rest anyway, even if route_valid==false
+   bsp_route_dirty = true; // flush cache
+   bsp_cache_building = false; // interrupt old rebuilding process if pending
+}
+
+// ============================================================================
+// NavFlagCacheStart
+// ----------------------------------------------------------------------------
+// Готовит НОВОЕ построение кэша для текущего route_nodes:
+//   - проверяет валидность маршрута/графа;
+//   - при несовпадении длины массива делает setsize (новые элементы = 0);
+//   - ЛЮБЫЕ существующие значения bsp_route_flag НЕ сбрасывает;
+//   - вычисляет bbox маршрута по XY (+NAV_XY_RADIUS);
+//   - сбрасывает курсор в 0 и включает bsp_cache_building.
+// Само заполнение флагов делает NavFlagCacheStep() по частям из tick.
+// ============================================================================
+function NavFlagCacheStart(){
+   local int k;
+   local vector A2;
+
+   bsp_cache_building = False;
+   bsp_cache_i        = 0;
+   bsp_route_dirty    = False;
+   if (!grid_ready) BuildEdgeGrid();
+
+   // Нет валидного маршрута — строить нечего.
+   // ВАЖНО: массив специально не чистим (старые флаги останутся до перестройки).
+   if (!route_valid || MarkGraph == None || meshverts_qty <= 0) return;
+   if (route_nodes.size() < 1) return;
+
+   // Размер массива выравниваем ТОЛЬКО при несовпадении (не обнуляет данные,
+   // если длина уже правильная). При расширении новые ячейки = 0.
+   if (bsp_route_flag.size() != meshverts_qty)
+      bsp_route_flag.setsize(meshverts_qty);
+
+   // bbox маршрута по XY (+NAV_XY_RADIUS) для отсева точек
+   A2 = MarkGraph.NodeLoc_arr[route_nodes[0]];
+   route_bbox_min = A2;   route_bbox_max = A2;
+   for (k = 1; k < route_nodes.size(); k++){
+      A2 = MarkGraph.NodeLoc_arr[route_nodes[k]];
+      if (A2.X < route_bbox_min.X) route_bbox_min.X = A2.X;
+      if (A2.X > route_bbox_max.X) route_bbox_max.X = A2.X;
+      if (A2.Y < route_bbox_min.Y) route_bbox_min.Y = A2.Y;
+      if (A2.Y > route_bbox_max.Y) route_bbox_max.Y = A2.Y;
+   }
+   route_bbox_min.X -= NAV_XY_RADIUS;   route_bbox_min.Y -= NAV_XY_RADIUS;
+   route_bbox_max.X += NAV_XY_RADIUS;   route_bbox_max.Y += NAV_XY_RADIUS;
+
+   if (bsp_cache_budget <= 0) bsp_cache_budget = 1500;  // точек за tick (настраивается)
+   bsp_cache_building = True;
+}
+
+// ============================================================================
+// NavFlagCacheStep
+// ----------------------------------------------------------------------------
+// Обрабатывает до bsp_cache_budget точек за вызов, ПЕРЕЗАПИСЫВАЯ их флаги
+// по текущему маршруту. Точки до курсора сохраняют прошлые значения, поэтому:
+//   - старые 1 (пройденные сегменты) гаснут постепенно по мере продвижения;
+//   - новые 1 загораются по мере продвижения.
+// Возвращает True, когда весь массив обработан.
+// ============================================================================
+function bool NavFlagCacheStep(){
+   local int processed;
+   if (!bsp_cache_building) return True;
+   // Защита от несовпадения состояния (напр., перезагрузка карты посреди шага).
+   if (meshverts_qty <= 0 || bsp_route_flag.size() != meshverts_qty){
+      bsp_cache_building = False;
+      return True;
+   }
+   processed = 0;
+
+   while (bsp_cache_i < meshverts_qty && processed < bsp_cache_budget){
+      // NavPointInCorridor — текущая (не оптимизированная) проверка сегментов.
+//      bsp_route_flag[bsp_cache_i] = NavPointInCorridor(meshverts[bsp_cache_i]) ? 1 : 0;
+
+      if(NavPointNearRouteFast(meshverts[bsp_cache_i]))
+//    if(NavPointNearRoute(meshverts[bsp_cache_i]))
+           bsp_route_flag[bsp_cache_i] = 1;
+      else bsp_route_flag[bsp_cache_i] = 0;
+
+      bsp_cache_i = bsp_cache_i + 1;
+      processed   = processed + 1;
+   }
+   if(bsp_cache_i >= meshverts_qty){
+      bsp_cache_building = False;   // готово
+      return True;
+   }
+   return False;                    // будут ещё тики
+}
+
+// ============================================================================
+// NavBuildFlagCache
+// ----------------------------------------------------------------------------
+// Пересчитывает bsp_route_flag для ТЕКУЩЕГО маршрута. Вызывается один раз при
+// изменении маршрута (bsp_route_dirty), НЕ каждый кадр.
+//
+// Оптимизации:
+//  1) bbox-фильтр по XY: точки вне габаритов маршрута (+NAV_XY_RADIUS) сразу 0.
+//  2) скалярная арифметика по сегментам (без пересборки vector-объектов).
+//  3) ранний break по первому подходящему сегменту.
+//
+// Стоимость: O(meshverts_qty) при удачном bbox, иначе O(meshverts_qty * segments)
+// НО только раз в 0.8 c, а не 60+ раз в секунду.
+// ============================================================================
+function NavBuildFlagCache(){
+   local int    i, k, n;
+   local vector A2, B2, AB;
+   local float  t, ab2, zr, dx, dy;
+   local bool   bHit;
+
+   bsp_route_dirty = False;
+
+   // Нет маршрута — кэш пуст (pass1 просто не будет подсвечивать).
+   if (!route_valid || MarkGraph == None || meshverts_qty <= 0){
+      bsp_route_flag.setsize(0);
+      return;
+   }
+
+   n = route_nodes.size();
+   if (n < 1){ bsp_route_flag.setsize(0); return; }
+
+   // Кэш по размеру текущего массива BSP-точек.
+   if (bsp_route_flag.size() != meshverts_qty)
+      bsp_route_flag.setsize(meshverts_qty);
+
+   // --- bbox маршрута по XY (запас = NAV_XY_RADIUS) --------------------------
+   A2 = MarkGraph.NodeLoc_arr[route_nodes[0]];
+   route_bbox_min = A2;   route_bbox_max = A2;
+   for (k = 1; k < n; k++){
+      A2 = MarkGraph.NodeLoc_arr[route_nodes[k]];
+      if (A2.X < route_bbox_min.X) route_bbox_min.X = A2.X;
+      if (A2.X > route_bbox_max.X) route_bbox_max.X = A2.X;
+      if (A2.Y < route_bbox_min.Y) route_bbox_min.Y = A2.Y;
+      if (A2.Y > route_bbox_max.Y) route_bbox_max.Y = A2.Y;
+   }
+   route_bbox_min.X -= NAV_XY_RADIUS;   route_bbox_min.Y -= NAV_XY_RADIUS;
+   route_bbox_max.X += NAV_XY_RADIUS;   route_bbox_max.Y += NAV_XY_RADIUS;
+
+   // --- единый проход по BSP-точкам -----------------------------------------
+   for (i = 0; i < meshverts_qty; i++){
+      // 1) быстрый отсев по bbox
+      if (meshverts[i].X < route_bbox_min.X || meshverts[i].X > route_bbox_max.X ||
+          meshverts[i].Y < route_bbox_min.Y || meshverts[i].Y > route_bbox_max.Y){
+         bsp_route_flag[i] = 0;
+         continue;
+      }
+
+      bHit = False;
+
+      // 2) частный случай: маршрут из одного узла
+      if (n == 1){
+         A2 = MarkGraph.NodeLoc_arr[route_nodes[0]];
+         dx = meshverts[i].X - A2.X;
+         dy = meshverts[i].Y - A2.Y;
+         if (dx*dx + dy*dy <= NAV_XY_RADIUS*NAV_XY_RADIUS &&
+             Abs(meshverts[i].Z - A2.Z) <= NAV_Z_RADIUS) bHit = True;
+      }
+      // 3) общий случай: перебор сегментов маршрута
+      else {
+         for (k = 0; k < n - 1; k++){
+            A2 = MarkGraph.NodeLoc_arr[route_nodes[k]];
+            B2 = MarkGraph.NodeLoc_arr[route_nodes[k + 1]];
+            AB.X = B2.X - A2.X;
+            AB.Y = B2.Y - A2.Y;
+            ab2  = AB.X*AB.X + AB.Y*AB.Y;
+
+            // проекция точки на сегмент, с clamp t в [0,1]
+            if (ab2 < 0.0001) t = 0.0;
+            else {
+               t = ((meshverts[i].X - A2.X)*AB.X + (meshverts[i].Y - A2.Y)*AB.Y) / ab2;
+               if (t < 0.0) t = 0.0;
+               else if (t > 1.0) t = 1.0;
+            }
+
+            // расстояние по XY от точки до проекции
+            dx = (A2.X + AB.X*t) - meshverts[i].X;
+            dy = (A2.Y + AB.Y*t) - meshverts[i].Y;
+            if (dx*dx + dy*dy > NAV_XY_RADIUS*NAV_XY_RADIUS) continue;
+
+            // интерполированный Z маршрута в точке t
+            zr = A2.Z + (B2.Z - A2.Z) * t;
+            if (Abs(meshverts[i].Z - zr) <= NAV_Z_RADIUS){
+               bHit = True;
+               break;                       // нашли сегмент — дальше не проверяем
+            }
+         }
+      }
+
+      bsp_route_flag[i] = bHit ? 1 : 0;
+   }
+}
+
+// BSP-dot is close by XY, Z (interp) radiuses
+// segment = pair of route nodes, recolor centers - along segment line
+function bool NavPointNearRoute(vector P){
+   local int k, n;
+   local vector A2, B2, AB, AP, proj;
+   local float t, ab2, zr;
+
+   if (MarkGraph==None) return False;
+   if (!route_valid) return False;
+   n = route_nodes.size();
+   if (n < 1) return False;
+
+   // path from one node, check dist
+   if (n == 1){
+      A2 = MarkGraph.NodeLoc_arr[route_nodes[0]];
+      if (Square(P.X - A2.X) + Square(P.Y - A2.Y) <= Square(NAV_XY_RADIUS)
+          && Abs(P.Z - A2.Z) <= NAV_Z_RADIUS) return True;
+      return False;
+   }
+
+   for (k = 0; k < n - 1; k++){
+      A2 = MarkGraph.NodeLoc_arr[route_nodes[k]];
+      B2 = MarkGraph.NodeLoc_arr[route_nodes[k + 1]];
+
+      // project P onto AB in XY surface
+      AB.X = B2.X - A2.X;   AB.Y = B2.Y - A2.Y;
+      AP.X = P.X  - A2.X;   AP.Y = P.Y  - A2.Y;
+      ab2  = AB.X*AB.X + AB.Y*AB.Y;
+      if (ab2 < 0.0001) t = 0.0;
+      else { t = (AP.X*AB.X + AP.Y*AB.Y) / ab2;  t = FClamp(t, 0.0, 1.0); }
+
+      // dist by XY from P to projected
+      proj.X = A2.X + AB.X * t;
+      proj.Y = A2.Y + AB.Y * t;
+      if (Square(P.X - proj.X) + Square(P.Y - proj.Y) > Square(NAV_XY_RADIUS)) continue;
+
+      // interpolate Z
+      zr = A2.Z + (B2.Z - A2.Z) * t;
+      if (Abs(P.Z - zr) <= NAV_Z_RADIUS) return True;
+   }
+   return False;
+}
+
+// ============================================================================
+// NavPointNearRouteFast
+// ----------------------------------------------------------------------------
+// O(1)-в-среднем проверка: точка P попадает в коридор ТЕКУЩЕГО маршрута.
+// 1) определяем ячейку сетки; вне сетки -> False
+// 2) идём по списку рёбер ячейки; пропускаем рёбра не из маршрута (edge_in_route=0)
+// 3) точная проверка: XY-расстояние до ребра <= NAV_XY_RADIUS,
+//    Z по ближайшему концу + запас на перепад ребра.
+// ============================================================================
+function bool NavPointNearRouteFast(vector P){
+   local int    bx, by, cell, k, e, ia, ib;
+   local vector A2, B2, AB;
+   local float  t, ab2, dx, dy, ztol, zref, dz;
+
+   if (!grid_ready) return False;
+
+   bx = int((P.X - grid_min.X) / grid_cell);
+   by = int((P.Y - grid_min.Y) / grid_cell);
+   if (bx < 0 || bx >= grid_w || by < 0 || by >= grid_h) return False;
+
+   cell = by * grid_w + bx;
+   k = grid_head[cell];
+   while (k != -1){
+      e = grid_seg[k];
+      if (e >= 0 && e < edge_in_route.size() && edge_in_route[e] != 0){
+         ia = MarkGraph.EdgeA[e];  ib = MarkGraph.EdgeB[e];
+         A2 = MarkGraph.NodeLoc_arr[ia];
+         B2 = MarkGraph.NodeLoc_arr[ib];
+
+         AB.X = B2.X - A2.X;  AB.Y = B2.Y - A2.Y;
+         ab2  = AB.X*AB.X + AB.Y*AB.Y;
+         if (ab2 < 0.0001) t = 0.0;
+         else {
+            t = ((P.X - A2.X)*AB.X + (P.Y - A2.Y)*AB.Y) / ab2;
+            if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+         }
+         dx = (A2.X + AB.X*t) - P.X;
+         dy = (A2.Y + AB.Y*t) - P.Y;
+         if (dx*dx + dy*dy <= NAV_XY_RADIUS*NAV_XY_RADIUS){
+            // Z: по ближайшему концу + запас на перепад (компенсация горбов/впадин)
+            dz = Abs(B2.Z - A2.Z);
+            ztol = NAV_Z_RADIUS + dz * 0.5;
+            zref = (t <= 0.5) ? A2.Z : B2.Z;
+            if (Abs(P.Z - zref) <= ztol) return True;
+         }
+      }
+      k = grid_next[k];
+   }
+   return False;
+}
+
+// ============================================================================
+// NavMarkRouteEdges
+// ----------------------------------------------------------------------------
+// Обновляет edge_in_route для ТЕКУЩЕГО route_nodes:
+//  1) сбрасывает маркеры ПРОШЛОГО маршрута (route_edge_ids);
+//  2) для каждой пары route_nodes[k]->route_nodes[k+1] находит ребро через
+//     CSR-соседей (FindEdgeFast, O(degree)) и ставит маркер.
+// Стоимость O(длина маршрута * degree) — не зависит от размеров графа.
+// ============================================================================
+function NavMarkRouteEdges(){
+   local int k, n, e;
+   local array<int> new_ids;
+
+   if (MarkGraph == None) return;
+
+   // размер маркера под число рёбер (расширяем только при необходимости)
+   if (edge_in_route.size() != MarkGraph.Edges_qty)
+      edge_in_route.setsize(MarkGraph.Edges_qty);
+
+   // 1) сброс прошлого маршрута
+   for (k = 0; k < route_edge_ids.size(); k++){
+      e = route_edge_ids[k];
+      if (e >= 0 && e < edge_in_route.size()) edge_in_route[e] = 0;
+   }
+   route_edge_ids.setsize(0);
+
+   // 2) пометка нового маршрута
+   n = route_nodes.size();
+   for (k = 0; k < n - 1; k++){
+      e = MarkGraph.FindEdgeFast(route_nodes[k], route_nodes[k + 1]);
+      if (e < 0) continue;
+      if (edge_in_route[e] == 0){
+         edge_in_route[e] = 1;
+         route_edge_ids.Add(e);
+      }
+   }
+}
+
 function tick(float f){
    local playerpawn p;
    local pawn pt;
@@ -2934,6 +3506,7 @@ function tick(float f){
    azm_install_areamap_by_tick(f);           // shitty: installquery wont exec until no owner of aerwpn
    ena_render_scope = (p.weapon == self);
    do_tick_accept_mapdata();
+   do_tick_navroute(f);
    do_tick_azm_altmap(p, f);
    do_tick_azm_autocam(p, f);
    do_tick_reactors(f);
@@ -3863,7 +4436,6 @@ function azm_install_areamap_by_tick(float f){
    self.SetPropertyText("AZM_Align",areamap_datacell.GetPropertyText("LevelOffset"));
 //   areamap_datacell.setlocation(AZM_Align);
 //   areamap_datacell.setrotation(rot(0,0,0));
-
    azm_harvest_holomap(areamap_datacell); //old code // todo: move azm_harvest_holomap() inside this func
    azm_pivot_done          = false;
    azm_pivot_enable        = false;
@@ -3871,6 +4443,7 @@ function azm_install_areamap_by_tick(float f){
    meshverts_qty           = 0;
    readbuff_meshverts_seek = 0;
    ena_accept_mapdata      = true;   
+   NavInit();   // search RtNavData + fill objectives
 }
 
 function azm_install_areamap(){
@@ -3945,10 +4518,10 @@ function do_tick_accept_mapdata(){                     // queued reading
       b3 = ((c4 & 0x3F) << 2) | ((c5 >> 4) & 0x03);
       b4 = ((c5 & 0x0F) << 4) | ((c6 >> 2) & 0x0F);
       b5 = ((c6 & 0x03) << 6) | ( c7       & 0x3F);
-      // assemble to int      // recover int sign
-      x_raw = (b0 << 8) | b1; if((x_raw & 32768) != 0) x_raw = x_raw | -65536;
-      y_raw = (b2 << 8) | b3; if((y_raw & 32768) != 0) y_raw = y_raw | -65536;
-      z_raw = (b4 << 8) | b5; if((z_raw & 32768) != 0) z_raw = z_raw | -65536;
+      // assemble to int        // recover int sign
+      x_raw = (b0 << 8) | b1;   if((x_raw & 32768) != 0) x_raw = x_raw | -65536;
+      y_raw = (b2 << 8) | b3;   if((y_raw & 32768) != 0) y_raw = y_raw | -65536;
+      z_raw = (b4 << 8) | b5;   if((z_raw & 32768) != 0) z_raw = z_raw | -65536;
       temp_vector.X = x_raw;
       temp_vector.Y = y_raw;
       temp_vector.Z = z_raw;
@@ -3975,8 +4548,7 @@ function do_tick_accept_mapdata(){                     // queued reading
 function azm_recompute_pivot_comp(){
    local int i;
    local vector bb_min, bb_max, c;
-   broadcastmessage("recomppivot query");
-   azm_pivot_comp = vect(0,0,0);  // todo ensure this will be 0 then travel to next level
+   azm_pivot_comp = vect(0,0,0);  // todo ensure this will be 0 when travel to next level
    azm_pivot_enable = false;
    if(meshverts_qty == 0) return;
    bb_min = meshverts[0]; bb_max = meshverts[0];
@@ -3990,21 +4562,12 @@ function azm_recompute_pivot_comp(){
    // in holo-space: c * azm_holo_scale (out axes line up: xv/yv/zv from cam_right/up/fwd)
    azm_pivot_comp = -(c - AZM_Align);
    azm_pivot_enable = true;
-
-/*          debugstr = "qty=" $ meshverts_qty $ "/" $ readbuff_mapdata_qty $
-                   " bbmin=" $ bb_min $ " bbmax=" $ bb_max $
-                   " c=" $ azm_pivot_comp $" |bb|="$vsize(bb_max-bb_min); */
-broadcastmessage("recomppivot done");
-   
 }
 
 function azm_harvest_holomap(actor ahm_data){          // oneshot reading
    local int i, n;
-//   ahm_data.AllFrameVerts(meshverts);  // inherit dotcloud
-
    self.setPropertyText("readbuff_mapdata_qty",ahm_data.getPropertyText("MapData_qty"));    // parse meshverts qty
    readbuff_entry_qty = ceil(readbuff_mapdata_qty/128.0);
-
    self.setPropertyText("readbuff_reactors_qty",ahm_data.getPropertyText("ReactorData_qty"));    // parse reactors
    n = readbuff_reactors_qty;
    if(n > AZM_REACTOR_MAX) n = AZM_REACTOR_MAX;
@@ -4083,7 +4646,6 @@ function bool azm_parse_reactor_row(string row, int idx){
    if(mv.isInState('TriggerControl'))   trig_state = true; // ignore non-trigger states
    if(mv.isInState('TriggerToggle'))    trig_state = true;
    if(mv.isInState('TriggerOpenTimed')) trig_state = true;
-   broadcastmessage("parsereactor: " $ mv);
    if(!trig_state) return true;
    foreach AllActors(class'Trigger', tr){ if(mv.tag == tr.event) break; tr = none; }
    azm_reactors[idx].trig_ref = tr;
@@ -4723,4 +5285,12 @@ defaultproperties{
    readbuff_mapdata_qty=0
    readbuff_entry_qty=0
    ena_accept_mapdata=false
+   tobjective_qty=0
+   tobjective_sel=-1
+   route_valid=false
+   bsp_route_dirty=true
+   bsp_cache_building=false
+   bsp_cache_i=0
+   grid_ready=false
+   bsp_cache_budget=250
 }
