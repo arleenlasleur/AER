@@ -2991,7 +2991,7 @@ function NavEnsureGraph(){              // this must be called after azm_install
 
 //   foreach AllActors(Class'Actor', Store){
 //      if (InStr(string(Store.Class), "RtNavStore") != -1){
-         MarkGraph = new(Self) Class'RtNavGraphRO';
+         MarkGraph = new(level) class'RtNavGraphRO';
          MarkGraph.LoadFromStore(areamap_datacell);
          BuildEdgeGrid();
 //         return;
@@ -5095,8 +5095,23 @@ final function int GetB64Val(string char){
     return 0;
 }
 
-function Destroyed(){
-   super.destroyed();
+function NavDropGraph(){
+   MarkGraph = none;     // release
+   grid_ready = False;
+   grid_head.setsize(0);
+   grid_next.setsize(0);
+   grid_seg.setsize(0);
+   edge_in_route.setsize(0);
+   route_edge_ids.setsize(0);
+   bsp_route_flag.setsize(0);
+   route_nodes.setsize(0);
+   route_valid = false;
+   bsp_route_dirty = false;
+   bsp_cache_building = false;
+   bsp_cache_i = 0;
+}
+
+event Destroyed(){
    query_forcefield(0,0);
    query_forcefield(1,0);
    collapse_shield();
@@ -5104,6 +5119,14 @@ function Destroyed(){
    query_laser(false,false);
    aercfg_killkey();
    if(canvas_finfo != none) canvas_finfo.Destroy();
+//   if(MarkGraph!=none) MarkGraph.FreeData();
+   NavDropGraph();
+   super.destroyed();
+}
+
+event TravelPostAccept(){
+   NavDropGraph();
+   super.TravelPostAccept();
 }
 
 defaultproperties{
