@@ -1,10 +1,6 @@
 // ==============================================================================================================================
 // AER - Assault Electromagnetic Rifle, by Arleen Lasleur; orig. concept around Aug 2012, active dev since May 2023
 // ==============================================================================================================================
-//todo areamap
-// spawnable custom location pathnode (and think how to export them from unrealed)
-// custom already-placed pathnodes (ignore most factory-default)
-
 // todo autoincrease projspeed, proj starts with visible slow speed + mb mesh, go to 12000+ speed after short delay, +sonic break snd
 // todo invis degrade by radius energyfields
 // todo atmosphereless tunnels (same as machimegun cutspace F2/F1 switch task). same to toxicsmoke. ideal - toxicliquid
@@ -2985,18 +2981,11 @@ function do_tick_reactors(float f){
 // Найти RtNavStore в уровне и (пере)загрузить из него RtNavGraphRO.
 // ?? lazy update of ref to MarkGraph (may be spawned not immediately)
 function NavEnsureGraph(){              // this must be called after azm_install
-//   local Actor Store;
    if(MarkGraph!=None) return;          // already loaded
    if(areamap_datacell==none) return;   // no dataprovider
-
-//   foreach AllActors(Class'Actor', Store){
-//      if (InStr(string(Store.Class), "RtNavStore") != -1){
-         MarkGraph = new(level) class'RtNavGraphRO';
-         MarkGraph.LoadFromStore(areamap_datacell);
-         BuildEdgeGrid();
-//         return;
-//      }
-//   }
+   MarkGraph = new(level) class'RtNavGraphRO';
+   MarkGraph.LoadFromStore(areamap_datacell);
+   BuildEdgeGrid();
 }
 
 // MarkGraph may be set later.
@@ -3047,13 +3036,12 @@ function float ComputeGridCell(float width, float height){
 // её накрывают. Вызывается ОДИН раз после MarkGraph.LoadFromStore().
 // ============================================================================
 function BuildEdgeGrid(){
-   local int    e, a, b, bx, by, bx0, bx1, by0, by1, cell, pad;
+   local int    e, /*a, b,*/ bx, by, bx0, bx1, by0, by1, cell /*, pad */;
    local vector A2, B2, mn, mx;
    local float  wid, hei;
 
    grid_ready = False;
    grid_head.setsize(0);
-  // todo del>  grid_head_qty_check:   // (set below)
    grid_next.setsize(0);
    grid_seg.setsize(0);
    grid_w = 0; grid_h = 0;
@@ -3113,7 +3101,7 @@ function BuildEdgeGrid(){
 // processing objectives fwd/back (enabled only)
 // return -1 if no more valid
 function int NavStepObjective(int from, int step){
-   local int i, idx, cnt;
+   local int idx, cnt;
    if (tobjective_qty <= 0) return -1;
    cnt = 0;                 // protect from inf loop if all disabled
    idx = (from < 0) ? ((step > 0) ? -1 : 0) : from;
@@ -3467,7 +3455,6 @@ function bool NavPointNearRouteFast(vector P){
 // ============================================================================
 function NavMarkRouteEdges(){
    local int k, n, e;
-   local array<int> new_ids;
 
    if (MarkGraph == None) return;
 
@@ -3736,12 +3723,6 @@ function TravelPreAccept(){
    level_setup();
 }
 
-/*
-simulated event travelpostaccept(){
-   super.travelpostaccept();
-//   postbeginplay();
-}
-  */
 simulated function postbeginplay(){
    aer_setup();
    owner_setup();
@@ -4434,9 +4415,7 @@ function azm_install_areamap_by_tick(float f){
    broadcastmessage("AZM install executed. "$areamap_datacell);
    if(areamap_datacell==none) return;
    self.SetPropertyText("AZM_Align",areamap_datacell.GetPropertyText("LevelOffset"));
-//   areamap_datacell.setlocation(AZM_Align);
-//   areamap_datacell.setrotation(rot(0,0,0));
-   azm_harvest_holomap(areamap_datacell); //old code // todo: move azm_harvest_holomap() inside this func
+   azm_harvest_holomap(areamap_datacell); // todo: move azm_harvest_holomap() inside this func
    azm_pivot_done          = false;
    azm_pivot_enable        = false;
    azm_pivot_comp          = vect(0,0,0);
@@ -4459,8 +4438,6 @@ function do_tick_accept_mapdata(){                     // queued reading
 
         local string curr_line;
         local int line_len;
-//        local int iterations_this_tick;
-        
         local int c0, c1, c2, c3, c4, c5, c6, c7;
         local int b0, b1, b2, b3, b4, b5;
         local int x_raw, y_raw, z_raw;
@@ -4499,9 +4476,7 @@ function do_tick_accept_mapdata(){                     // queued reading
 
    // 4: unpack 8 base64 to 1 vect
    current_char_idx = 0;
-   while((current_char_idx + 8) <= line_len && meshverts_qty < readbuff_mapdata_qty){ // new code
-// while( current_char_idx      <  line_len && meshverts_qty < readbuff_mapdata_qty){
-//   for(current_char_idx=0;current_char_idx<line_len;current_char_idx++){  //  && total_vectors_decoded < vector_total_count)  // wtf? already true
+   while((current_char_idx + 8) <= line_len && meshverts_qty < readbuff_mapdata_qty){
       progress = (float(meshverts_qty) / float(readbuff_mapdata_qty)) * 100.0;
 
       c0 = GetB64Val(Mid(curr_line, current_char_idx,     1)); // extr 8 char of base64
@@ -4808,11 +4783,6 @@ function give_aer_slaveitems(){
    if(t == none){
       t = spawn(class'AerWk_TDS',,,vect(32767,32767,32767));
       p.addinventory(t); t.becomeitem(); t.gotostate('idle2');   }
-  /* m = AZM_DataCell(p.findinventorytype(class'AZM_DataCell'));
-   if(m == none){
-      m = spawn(class'AZM_DataCell',,,vect(32767,32767,32767));
-      p.addinventory(m); m.becomeitem(); m.gotostate('idle2');   }
-   areamap_datacell = m;*/
 //              mpo = none;                                   // todo pawnovl - removed
 //              foreach allactors(class'AerGr_PO',mpo) break;
 //              if(mpo==none) mpo = spawn(class'AerGr_PO',,,vect(32767,32767,32767));
@@ -5119,7 +5089,7 @@ event Destroyed(){
    query_laser(false,false);
    aercfg_killkey();
    if(canvas_finfo != none) canvas_finfo.Destroy();
-//   if(MarkGraph!=none) MarkGraph.FreeData();
+// if(MarkGraph!=none) MarkGraph.FreeData();
    NavDropGraph();
    super.destroyed();
 }
@@ -5278,8 +5248,10 @@ defaultproperties{
    MultiSkins(2)=Texture'AER.Skin.aermtlb'
    MultiSkins(3)=ScriptedTexture'AER.Disp.aerscreen'
    bCanThrow=false
-   BaseFireInterval=0.092
-   BaseScrollInterval=0.046
+//   BaseFireInterval=0.092
+//   BaseScrollInterval=0.046
+   BaseFireInterval=0.112
+   BaseScrollInterval=0.056
    shakemag=0.0
    shaketime=0.0
    shakevert=0.0
